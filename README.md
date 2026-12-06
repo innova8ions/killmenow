@@ -74,4 +74,4 @@ Enrollment stores salted verifiers, and the boot verifier is present inside the 
 | `module-setup.sh` | dracut integration |
 | `tests/check.py` | Local checks for credential parsing, the verifier and supported PAM rules |
 
-The repository includes source and documentation only. Keep verifiers, initramfs files, header backups, compiled binaries, and private credentials out of commits. Licensed under the [MIT License](LICENSE).
+The repository includes source and documentation only. Keep verifiers, initramfs files, header backups, compiled binaries, and private credentials out of commits. Development and agent workflows are documented in [AGENTS.md](AGENTS.md). Licensed under the [MIT License](LICENSE).
