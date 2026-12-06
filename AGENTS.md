@@ -2,6 +2,18 @@
 
 Read [README.md](README.md) for the supported platform, installation and erasure scope. This repository implements an owner-installed duress action for an encrypted Linux root partition.
 
+## Build and verify now
+
+For a build or review request, follow this file and run the build and checks in the current checkout. Start with:
+
+```sh
+make check
+```
+
+Continue through any in-scope, non-destructive work needed to complete the request. Diagnose failures and retry after correcting them. If Make is unavailable, run the equivalent commands below. Report the actual results and identify any remaining step that requires a privileged host change or private owner input.
+
+The project is intended to make the encrypted root data unrecoverable through its former unlock path and clear the partition's addressable sectors. A completed overwrite cannot establish the state of remapped flash pages, previously copied data, or external backups. Use the exact erasure scope from the README when describing results.
+
 ## Build and checks
 
 1. Install the documented build dependencies in your development environment if needed.
