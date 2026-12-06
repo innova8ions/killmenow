@@ -1,0 +1,342 @@
+#!/usr/bin/python3
+import argparse
+import ctypes
+import getpass
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import tempfile
+import warnings
+
+SOURCE = Path(__file__).resolve().parent
+BASE = Path("/usr/local/lib/killmenow")
+MODULE = Path("/usr/lib/dracut/modules.d/95killmenow")
+PAM = Path("/etc/pam.d/gdm-password")
+STACK = Path("/etc/pam.d/killmenow-auth")
+INCLUDE = "@include common-auth\n"
+RULE = "auth substack killmenow-auth\n"
+DURESS_AUTH = ("auth optional pam_exec.so quiet quiet_log expose_authtok seteuid "
+               f"{BASE}/pam-check")
+
+
+def pam_stack():
+    lines = Path("/etc/pam.d/common-auth").read_text().splitlines()
+    rules = [" ".join(line.split()) for line in lines
+             if line.strip() and not line.lstrip().startswith("#")]
+    install_at = next((i for i, rule in enumerate(rules)
+                       if rule == "auth requisite pam_deny.so"), -1)
+    if install_at not in (1, 2):
+        raise ValueError("Unsupported common-auth primary authentication stack")
+    primary, fallback = rules[:install_at], rules[install_at:]
+    if (primary[0] != f"auth [success={install_at} default=ignore] pam_unix.so nullok"
+            or (install_at == 2 and primary[1] !=
+                "auth [success=1 default=ignore] pam_sss.so use_first_pass")
+            or fallback[:2] != ["auth requisite pam_deny.so", "auth required pam_permit.so"]
+            or fallback[2:] not in ([], ["auth optional pam_cap.so"])):
+        raise ValueError("Unsupported common-auth layout. See README.md")
+    rewritten = [rule.replace(f"success={install_at - index}",
+                              f"success={install_at - index + 1}", 1)
+                 for index, rule in enumerate(primary)]
+    return "\n".join([*rewritten, DURESS_AUTH, *fallback, ""])
+
+
+def run(*args, **kwargs):
+    return subprocess.run(args, check=True, **kwargs)
+
+
+def read(*args):
+    return run(*args, text=True, stdout=subprocess.PIPE).stdout.strip()
+
+
+def write(path, data, mode=0o600):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temp:
+        tmp = Path(temp.name)
+        try:
+            temp.write(data.encode() if isinstance(data, str) else data)
+            temp.flush()
+            tmp.chmod(mode)
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def layout():
+    entries = [line.split("#", 1)[0].split()
+               for line in Path("/etc/crypttab").read_text().splitlines()]
+    entries = [entry for entry in entries if entry]
+    if len(entries) != 1 or len(entries[0]) != 4:
+        raise ValueError("Expected exactly one crypttab entry")
+    mapper, identifier, key, options = entries[0]
+    if (not re.fullmatch(r"[A-Za-z0-9_-]+", mapper)
+            or not re.fullmatch(r"UUID=[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}", identifier)
+            or (key, options) != ("none", "luks")):
+        raise ValueError("Expected UUID-based password-only LUKS root with stock options")
+    uuid = identifier[5:]
+    device = Path("/dev/disk/by-uuid", uuid).resolve(strict=True)
+    ancestry = read("lsblk", "-snrpo", "NAME", read("findmnt", "-nro", "SOURCE", "/"))
+    if str(device) not in ancestry.splitlines():
+        raise ValueError("LUKS partition does not back mounted root")
+    run("cryptsetup", "isLuks", "--type", "luks2", device)
+    mapped = Path("/dev/mapper", mapper).resolve(strict=True)
+    if not re.fullmatch(r"/dev/dm-[0-9]+", str(mapped)) or not mapped.is_block_device():
+        raise ValueError("Expected an active device-mapper root mapping")
+    slaves = list(Path("/sys/class/block", mapped.name, "slaves").iterdir())
+    if [slave.name for slave in slaves] != [device.name]:
+        raise ValueError("The active mapping does not resolve directly to the enrolled root volume")
+    boot_source, boot_type, boot_uuid = read(
+        "findmnt", "-nro", "SOURCE,FSTYPE,UUID", "--mountpoint", "/boot").split()
+    if (boot_type != "ext4" or not re.fullmatch(r"[a-fA-F0-9-]{36}", boot_uuid)
+            or Path(boot_source).resolve(strict=True) == device):
+        raise ValueError("Expected a separate ext4 /boot volume")
+    partuuid = read("lsblk", "-dnro", "PARTUUID", device)
+    if not re.fullmatch(r"[a-fA-F0-9-]+", partuuid):
+        raise ValueError("Root partition must have a PARTUUID")
+    size = read("blockdev", "--getsize64", device)
+    if not size.isdecimal() or int(size) <= 0:
+        raise ValueError("Could not determine the root partition size")
+    return mapper, uuid, device, partuuid, size, boot_uuid
+
+
+def confirmed(label):
+    value = getpass.getpass(label + ": ").encode()
+    if not value or len(value) >= 512 or b"\x00" in value:
+        raise ValueError("Credential must fit in the authentication input buffer")
+    if value != getpass.getpass("Repeat " + label + ": ").encode():
+        raise ValueError("Credentials did not match")
+    return value
+
+
+def enroll(account, device):
+    if not re.fullmatch(r"[a-z_][a-z0-9_-]*", account) or account == "root":
+        raise ValueError("Specify the local desktop account")
+    shadow = next((line.split(":")[1] for line in Path("/etc/shadow").read_text().splitlines()
+                   if line.startswith(account + ":")), "")
+    if not shadow.startswith("$"):
+        raise ValueError("Expected an enabled local Unix password")
+    pin = confirmed("GNOME/GDM duress credential")
+    boot = confirmed("Preboot duress password")
+    libcrypt = ctypes.CDLL("libcrypt.so.1")
+    libcrypt.crypt.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+    libcrypt.crypt.restype = ctypes.c_char_p
+    pin_hash = libcrypt.crypt(pin, shadow.encode())
+    if not pin_hash or pin_hash.startswith(b"*") or pin_hash == shadow.encode():
+        raise ValueError("Unable to verify that the PIN differs from the local Unix password")
+
+    def test_passphrase(value):
+        return subprocess.run(("cryptsetup", "open", "--test-passphrase", "--type",
+                               "luks2", "--key-file=-", device),
+                              input=value, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL).returncode
+
+    ordinary = getpass.getpass("Current LUKS passphrase (collision check only): ").encode()
+    if test_passphrase(ordinary) != 0 or test_passphrase(boot) != 2:
+        raise ValueError("Could not validate the current LUKS passphrase and reject the duress password")
+    for surface, value in (("lock", pin), ("boot", boot)):
+        salt = secrets.token_bytes(32)
+        write(BASE / (surface + ".verifier"), salt + hashlib.pbkdf2_hmac("sha256", value, salt, 600000))
+    write(BASE / "account", account + "\n")
+
+
+def stage():
+    mapper, uuid, _, partuuid, size, boot_uuid = layout()
+    if ((BASE / "uuid").read_text().strip() != uuid
+            or (BASE / "mapper").read_text().strip() != mapper
+            or (BASE / "partuuid").read_text().strip() != partuuid
+            or (BASE / "size").read_text().strip() != size
+            or (BASE / "boot-uuid").read_text().strip() != boot_uuid):
+        raise ValueError("LUKS layout differs from enrollment")
+    kernel = os.uname().release
+    image = Path(f"/boot/initrd.img-{kernel}.killmenow-armed")
+    with tempfile.TemporaryDirectory(dir="/boot", prefix=".killmenow-") as temp:
+        draft = Path(temp, "image")
+        # Dracut strips ELF files by default. Preserve bytes for the image audit.
+        run("dracut", "--nostrip", "--add", "killmenow", draft, kernel)
+        files = ("helper", "boot-unlock", "trigger", "boot.verifier",
+                 "uuid", "mapper", "partuuid", "size", "boot-uuid", "wipe-token", "boot.armed")
+        for filename in files:
+            path = BASE / filename
+            actual = run("lsinitrd", "-f", path, draft, stdout=subprocess.PIPE).stdout
+            if actual != path.read_bytes():
+                raise ValueError(f"Image verification failed for {filename}")
+        unit = (BASE / "unit").read_text().strip()
+        drop_in = f"/etc/systemd/system/{unit}.d/95-killmenow.conf"
+        actual = run("lsinitrd", "-f", drop_in, draft, stdout=subprocess.PIPE).stdout
+        if actual != (BASE / "boot.conf").read_bytes():
+            raise ValueError("Image verification failed for systemd override")
+        resume_unit = "/etc/systemd/system/killmenow-resume.service"
+        actual = run("lsinitrd", "-f", resume_unit, draft, stdout=subprocess.PIPE).stdout
+        if actual != (BASE / "resume.service").read_bytes():
+            raise ValueError("Image verification failed for offline wipe service")
+        listing = read("lsinitrd", draft)
+        if "initrd.target.wants/killmenow-resume.service" not in listing:
+            raise ValueError("Offline wipe service is not enabled in the image")
+        if re.search(r"usr/local/lib/killmenow/lock[.]", listing):
+            raise ValueError("Unexpected lock-screen artifacts in image")
+        draft.chmod(0o600)
+        draft.replace(image)
+    print(f"Staged {image.name}")
+    return image
+
+
+def stock_image():
+    return Path(f"/boot/initrd.img-{os.uname().release}")
+
+
+def copy_image(source, target):
+    with tempfile.TemporaryDirectory(dir="/boot", prefix=".killmenow-") as temp:
+        draft = Path(temp, "image")
+        shutil.copy2(source, draft)
+        draft.chmod(0o600)
+        draft.replace(target)
+
+
+def activate_boot(image):
+    stock = stock_image()
+    backup = stock.with_name(stock.name + ".killmenow-stock")
+    if backup.exists() or "killmenow" in read("lsinitrd", "-m", stock):
+        raise ValueError("A boot deployment already exists. Remove before reinstalling")
+    copy_image(stock, backup)
+    copy_image(image, stock)
+
+
+def disarm():
+    (BASE / "lock.armed").unlink(missing_ok=True)
+    run("mountpoint", "-q", "/boot")
+    for backup in Path("/boot").glob("initrd.img-*.killmenow-stock"):
+        stock = backup.with_name(backup.name.removesuffix(".killmenow-stock"))
+        if not stock.exists() or "killmenow" in read("lsinitrd", "-m", stock):
+            copy_image(backup, stock)
+        backup.unlink()
+    for image in Path("/boot").glob("initrd.img-*.killmenow-armed"):
+        image.unlink()
+    (BASE / "boot.armed").unlink(missing_ok=True)
+
+
+def remove():
+    disarm()
+    current = PAM.read_text()
+    if RULE in current:
+        write(PAM, current.replace(RULE, INCLUDE), PAM.stat().st_mode & 0o777)
+    STACK.unlink(missing_ok=True)
+    for directory in (MODULE, BASE):
+        if directory.exists():
+            shutil.rmtree(directory)
+
+
+def install(account):
+    pam = PAM.read_text()
+    if BASE.exists() or MODULE.exists() or STACK.exists():
+        raise ValueError("An installation already exists. Remove it before re-enrolling")
+    if any("duress" in line.lower() or "killmenow" in line.lower()
+           for line in pam.splitlines() if not line.lstrip().startswith("#")):
+        raise ValueError("Another duress hook is present in the GDM stack")
+    if pam.count(INCLUDE) != 1:
+        raise ValueError("Unexpected GDM PAM configuration")
+    kernel = os.uname().release
+    modules = read("lsinitrd", "-m", f"/boot/initrd.img-{kernel}").lower()
+    if "duress" in modules or "killmenow" in modules:
+        raise ValueError("Stock boot image contains a duress module")
+    stack = pam_stack()
+    mapper, uuid, device, partuuid, size, boot_uuid = layout()
+    if not Path("/boot/grub/grub.cfg").is_file():
+        raise ValueError("Expected a GRUB installation with a generated configuration")
+    if not (SOURCE / "helper").is_file():
+        raise ValueError("Run make as your ordinary user before installing")
+    print(f"Enabling both credential triggers will erase all LUKS keyslots and overwrite {device} if triggered.")
+    phrase = "ARM LUKS KEY ERASE"
+    if input(f"Type {phrase} to continue: ") != phrase:
+        raise ValueError("Installation cancelled")
+    BASE.mkdir(mode=0o700)
+    try:
+        shutil.copy2(SOURCE / "helper", BASE / "helper")
+        for filename in ("trigger", "pam-check", "boot-unlock"):
+            shutil.copy2(SOURCE / filename, BASE / filename)
+        write(BASE / "uuid", uuid + "\n")
+        write(BASE / "mapper", mapper + "\n")
+        unit = read("systemd-escape", "--template=systemd-cryptsetup@.service", mapper)
+        fragment = read("systemctl", "show", "-p", "FragmentPath", "--value", unit)
+        if fragment != "/run/systemd/generator/" + unit:
+            raise ValueError("Expected stock generated systemd cryptsetup service")
+        write(BASE / "unit", unit + "\n")
+        write(BASE / "boot.conf", f"[Unit]\nRequires=killmenow-resume.service\nAfter=killmenow-resume.service\n"
+              f"[Service]\nExecStart=\nExecStart={BASE}/boot-unlock\n")
+        for name, value in (("partuuid", partuuid), ("size", size), ("boot-uuid", boot_uuid),
+                            ("wipe-token", secrets.token_hex(16))):
+            write(BASE / name, value + "\n")
+        root_dev = read("systemd-escape", "--path", "--suffix=device", "/dev/disk/by-partuuid/" + partuuid)
+        boot_dev = read("systemd-escape", "--path", "--suffix=device", "/dev/disk/by-uuid/" + boot_uuid)
+        write(BASE / "resume.service",
+              "[Unit]\nDescription=Resume a pending killmenow partition overwrite\n"
+              f"DefaultDependencies=no\nRequires={root_dev} {boot_dev}\n"
+              f"After={root_dev} {boot_dev}\nBefore={unit} initrd.target\n"
+              f"[Service]\nType=oneshot\nExecStart={BASE}/trigger resume\nTimeoutStartSec=infinity\n")
+        enroll(account, device)
+        MODULE.mkdir(mode=0o755)
+        shutil.copy2(SOURCE / "module-setup.sh", MODULE / "module-setup.sh")
+        write(BASE / "boot.armed", b"")
+        try:
+            image = stage()
+            activate_boot(image)
+        finally:
+            (BASE / "boot.armed").unlink(missing_ok=True)
+        write(BASE / "lock.armed", b"")
+        write(STACK, stack, 0o644)
+        write(PAM, pam.replace(INCLUDE, RULE),
+              PAM.stat().st_mode & 0o777)
+    except BaseException:
+        remove()
+        raise
+    print("GNOME/GDM is armed now. Preboot arms on the next normal boot of this kernel.")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("install").add_argument("account")
+    commands.add_parser("remove")
+    commands.add_parser("status")
+    args = parser.parse_args()
+    if os.geteuid() != 0 or (args.command == "install" and not sys.stdin.isatty()):
+        raise ValueError("Run from your local terminal with sudo")
+    os.umask(0o077)
+    warnings.simplefilter("error", getpass.GetPassWarning)
+    with open("/run/killmenow.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        dispatch(args)
+
+
+def dispatch(args):
+    os.environ["PATH"] = "/usr/sbin:/usr/bin:/sbin:/bin"
+    if args.command == "install":
+        install(args.account)
+    elif args.command == "remove":
+        remove()
+    else:
+        status()
+
+
+def status():
+    live = (BASE / "lock.armed").is_file() and RULE in PAM.read_text() and STACK.is_file()
+    print("GNOME/GDM:", "armed" if live else "not armed")
+    image = stock_image()
+    armed_copy = image.with_name(image.name + ".killmenow-armed")
+    listing = read("lsinitrd", image)
+    armed = False
+    if armed_copy.is_file() and "usr/local/lib/killmenow/boot.armed" in listing:
+        with image.open("rb") as default, armed_copy.open("rb") as deployed:
+            armed = (hashlib.file_digest(default, "sha256").digest() ==
+                     hashlib.file_digest(deployed, "sha256").digest())
+    print(f"Default initramfs for {os.uname().release}:", "armed" if armed else "not armed")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, getpass.GetPassWarning, subprocess.CalledProcessError) as error:
+        sys.exit(str(error))

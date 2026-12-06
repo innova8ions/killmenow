@@ -1,0 +1,32 @@
+#!/bin/sh
+set -eu
+ulimit -c 0
+base=/usr/local/lib/killmenow
+uuid=$(cat "$base/uuid")
+mapper=$(cat "$base/mapper")
+device=/dev/disk/by-uuid/$uuid
+[ -b "$device" ] || exit 2
+
+for attempt in 1 2 3; do
+    # Preserve trailing newlines through shell command substitution.
+    response=$(/usr/bin/systemd-ask-password --no-tty --timeout=0 -n \
+        --id="cryptsetup:$device" --icon=drive-harddisk \
+        "Please unlock disk $mapper:" && printf '.') || exit 2
+    password=${response%.}
+    unset response
+    if printf '%s' "$password" | /usr/sbin/cryptsetup --batch-mode \
+        --key-file=- open --type luks2 "$device" "$mapper"; then
+        unset password
+        exit 0
+    else
+        status=$?
+    fi
+    # cryptsetup returns 2 for a rejected credential. Other errors do not arm the trigger.
+    if [ "$status" -eq 2 ] &&
+        printf '%s' "$password" | "$base/helper" verify "$base/boot.verifier"; then
+        unset password
+        "$base/trigger" boot >/dev/null 2>&1 || :
+    fi
+    unset password
+done
+exit 1

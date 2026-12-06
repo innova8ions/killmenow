@@ -1,0 +1,7 @@
+/helper
+__pycache__/
+*.py[cod]
+*.verifier
+*.armed
+initrd.img*
+*.luks-header
