@@ -1,0 +1,4 @@
+#!/bin/sh
+# A failed inspection must never abort a kernel package upgrade.
+/usr/local/lib/killmenow-monitor/check refresh "$1" || echo "Kernel monitor could not save report" >&2
+exit 0

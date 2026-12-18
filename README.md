@@ -38,7 +38,49 @@ After installation, the GNOME/GDM password path is armed immediately for the enr
 sudo ./manage status
 ```
 
-This checks the live PAM rule and lock flag, then inspects the default initramfs and compares it with the staged armed copy. It does not establish which image was loaded into memory on a previous boot. Verify ordinary login and ordinary LUKS unlock with their respective credentials. **Entering either enrolled duress credential is a destructive test**, so use a disposable installation if you intend to test actual erasure.
+This checks the live PAM rule and lock flag, then checks the on-disk image for the running kernel and the default /boot/initrd.img link against their respective staged copies. It does not establish which image was loaded into memory on a previous boot. Verify ordinary login and ordinary LUKS unlock with their respective credentials. **Entering either enrolled duress credential is a destructive test**, so use a disposable installation if you intend to test actual erasure.
+
+## Optional kernel update notifications
+
+On Ubuntu with dracut, GNOME, systemd user sessions and libnotify-bin, run these
+commands from the checkout in your desktop terminal. Run only the setup command
+with sudo. The monitor is independent of enrollment and does not change PAM,
+boot images or credentials.
+
+```sh
+sudo ./monitor/setup install
+systemctl --user daemon-reload
+systemctl --user enable --now killmenow-monitor.timer
+```
+
+Setup checks the current images immediately. After kernel installation, a late
+/etc/kernel/postinst.d hook checks the updated kernel, the running kernel and
+/boot/initrd.img. The latter is the distribution default link. Custom GRUB
+selections can differ. A missing marker, missing image, failed inspection or
+absent or mismatched staged copy produces a warning. Duplicate paths are checked once.
+
+The hook saves the latest warnings in /var/lib/killmenow-monitor/report, readable
+by local users. An empty report means the checked images matched at check time.
+The user timer checks the report about once a minute during a graphical session,
+including after login. It retries if notify-send fails and suppresses duplicates
+for the same report during the lifetime of the user runtime directory.
+A newer check replaces the previous report. Desktop settings can hide banners.
+The hook cannot report updates that bypass it, and standalone image rebuilds
+may bypass it. Use the following to check the timer and refresh the report manually.
+
+```sh
+systemctl --user status killmenow-monitor.timer
+sudo /usr/local/lib/killmenow-monitor/check refresh
+```
+
+Repeat setup after updating the monitor source. To uninstall the monitor separately,
+including when retiring the main installation, run:
+
+```sh
+systemctl --user disable --now killmenow-monitor.timer
+sudo ./monitor/setup remove
+systemctl --user daemon-reload
+```
 
 ## Remove or recover before triggering
 

@@ -324,15 +324,10 @@ def dispatch(args):
 def status():
     live = (BASE / "lock.armed").is_file() and RULE in PAM.read_text() and STACK.is_file()
     print("GNOME/GDM:", "armed" if live else "not armed")
-    image = stock_image()
-    armed_copy = image.with_name(image.name + ".killmenow-armed")
-    listing = read("lsinitrd", image)
-    armed = False
-    if armed_copy.is_file() and "usr/local/lib/killmenow/boot.armed" in listing:
-        with image.open("rb") as default, armed_copy.open("rb") as deployed:
-            armed = (hashlib.file_digest(default, "sha256").digest() ==
-                     hashlib.file_digest(deployed, "sha256").digest())
-    print(f"Default initramfs for {os.uname().release}:", "armed" if armed else "not armed")
+    from kernel_monitor import checks
+    for line, _ in checks():
+        print(line)
+    print("On-disk images only. The loaded initramfs cannot be verified.")
 
 
 if __name__ == "__main__":

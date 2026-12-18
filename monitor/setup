@@ -1,0 +1,26 @@
+#!/bin/sh
+set -eu
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+cd "$(dirname "$0")"
+lib=/usr/local/lib/killmenow-monitor
+state=/var/lib/killmenow-monitor
+units=/etc/systemd/user
+hook=/etc/kernel/postinst.d/zzz-killmenow-monitor
+case "${1-}" in
+install)
+    test -x /usr/bin/lsinitrd && test -x /usr/bin/notify-send || {
+        echo "Install dracut and libnotify-bin first" >&2
+        exit 1
+    }
+    install -d -m 755 "$lib" "$state"
+    install -m 755 ../kernel_monitor.py "$lib/check"
+    install -m 644 killmenow-monitor.service killmenow-monitor.timer "$units/"
+    install -m 755 zzz-killmenow-monitor "$hook"
+    "$lib/check" refresh
+    ;;
+remove)
+    rm -f "$hook" "$units/killmenow-monitor.service" "$units/killmenow-monitor.timer" "$lib/check" "$state/report"
+    rmdir "$lib" "$state"
+    ;;
+*) echo "Usage: $0 install|remove" >&2; exit 2 ;;
+esac

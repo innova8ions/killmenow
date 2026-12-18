@@ -1,0 +1,8 @@
+[Unit]
+Description=Show pending preboot image warnings
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/lib/killmenow-monitor/check notify
